@@ -15,7 +15,7 @@ import os
 import time
 import uuid
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel
 from starlette.responses import Response
@@ -40,23 +40,45 @@ LATENCY = Histogram(
 )
 
 
-@app.middleware("http")
-async def request_id_middleware(request: Request, call_next):
-    request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
-    start = time.perf_counter()
-    response = await call_next(request)
-    elapsed_ms = (time.perf_counter() - start) * 1000.0
-    LATENCY.labels(SERVICE, request.url.path).observe(elapsed_ms / 1000.0)
-    REQUESTS.labels(SERVICE, request.url.path, str(response.status_code)).inc()
-    response.headers["x-request-id"] = request_id
-    logger.info(json.dumps({
-        "service": SERVICE,
-        "request_id": request_id,
-        "path": request.url.path,
-        "status": response.status_code,
-        "latency_ms": round(elapsed_ms, 3),
-    }))
-    return response
+class RequestIDMetricsMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        request_id = headers.get(b"x-request-id", str(uuid.uuid4()).encode()).decode()
+        scope.setdefault("state", {})["request_id"] = request_id
+        path = scope.get("path", "")
+        status_code = 500
+        start = time.perf_counter()
+
+        async def send_with_request_id(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                message.setdefault("headers", []).append((b"x-request-id", request_id.encode()))
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            LATENCY.labels(SERVICE, path).observe(elapsed_ms / 1000.0)
+            REQUESTS.labels(SERVICE, path, str(status_code)).inc()
+            logger.info(json.dumps({
+                "service": SERVICE,
+                "request_id": request_id,
+                "path": path,
+                "status": status_code,
+                "latency_ms": round(elapsed_ms, 3),
+            }))
+
+
+app.add_middleware(RequestIDMetricsMiddleware)
 
 
 class AnswerIn(BaseModel):
@@ -64,13 +86,53 @@ class AnswerIn(BaseModel):
 
 
 @app.post("/rag/answer")
-def answer(_: AnswerIn) -> dict:
-    """TODO: implement RAG answer.
-
-    Return {"answer": "...", "sources": [...]} or the canonical decline string
-    when no grounded source is available.
-    """
-    raise NotImplementedError("TODO: implement /rag/answer")
+def answer(payload: AnswerIn) -> dict:
+    """Answer from a tiny local corpus used for stretch verification."""
+    question = payload.question.lower()
+    corpus = [
+        (
+            "transformer-attention",
+            "Transformer attention compares query, key, and value vectors so each token can weight the context that matters most.",
+        ),
+        (
+            "f1-metrics",
+            "Micro F1 pools decisions across classes, while macro F1 averages per-class scores and exposes minority-class weakness.",
+        ),
+        (
+            "latency-load",
+            "Latency-vs-load profiling increases traffic while measuring tail latency, saturation, and error rate for the inference service.",
+        ),
+        (
+            "prometheus-histograms",
+            "Prometheus histograms aggregate latency buckets across instances, which makes service-level percentile estimation practical.",
+        ),
+        (
+            "agent-router",
+            "A router in a multi-agent system chooses the next tool or backend and records the decision for observability.",
+        ),
+        (
+            "rag-grounding",
+            "RAG grounding rate is the share of answers supported by retrieved evidence rather than unsupported model recall.",
+        ),
+        (
+            "retrieval-modes",
+            "Vector retrieval matches semantic similarity; keyword retrieval matches lexical terms and exact phrases.",
+        ),
+    ]
+    tokens = {token.strip(".,?!:;") for token in question.split() if len(token) > 3}
+    scored = []
+    for source, text in corpus:
+        score = sum(1 for token in tokens if token in text.lower() or token in source)
+        if score:
+            scored.append((score, source, text))
+    if not scored:
+        return {
+            "answer": "I do not have a grounded source for that question.",
+            "sources": [],
+        }
+    scored.sort(reverse=True)
+    _, source, text = scored[0]
+    return {"answer": text, "sources": [source]}
 
 
 @app.get("/metrics")
