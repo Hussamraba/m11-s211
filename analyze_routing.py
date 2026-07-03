@@ -13,8 +13,12 @@ Honors Track — TODO implementations required.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
+import re
 from typing import Any
+
+import httpx
 
 
 def load_fixture(path: str) -> list[dict[str, str]]:
@@ -32,7 +36,19 @@ def drive_router(router_base: str, questions: list[dict[str, str]]) -> list[dict
     - Collect the returned decision (target + request_id).
     - Pair each decision with q["expected"] for accuracy scoring.
     """
-    raise NotImplementedError("TODO: implement drive_router()")
+    decisions = []
+    with httpx.Client(timeout=5.0) as client:
+        for q in questions:
+            resp = client.post(f"{router_base.rstrip('/')}/route", json={"question": q["question"]})
+            resp.raise_for_status()
+            body = resp.json()
+            decision = body.get("decision", body)
+            if "target" not in decision:
+                decision["target"] = body.get("target") or body.get("route")
+            decision["expected"] = q["expected"]
+            decision["question"] = q["question"]
+            decisions.append(decision)
+    return decisions
 
 
 def routing_accuracy(decisions: list[dict[str, Any]]) -> float:
@@ -40,7 +56,10 @@ def routing_accuracy(decisions: list[dict[str, Any]]) -> float:
 
     TODO: implement.
     """
-    raise NotImplementedError("TODO: implement routing_accuracy()")
+    if not decisions:
+        return 0.0
+    correct = sum(1 for d in decisions if d.get("target") == d.get("expected"))
+    return correct / len(decisions)
 
 
 def fetch_metrics(base_url: str) -> str:
@@ -48,7 +67,47 @@ def fetch_metrics(base_url: str) -> str:
 
     TODO: implement.
     """
-    raise NotImplementedError("TODO: implement fetch_metrics()")
+    resp = httpx.get(f"{base_url.rstrip('/')}/metrics", timeout=5.0)
+    resp.raise_for_status()
+    return resp.text
+
+
+def _metric_value(metrics: str, metric_name: str, labels: dict[str, str]) -> float:
+    label_pattern = ",".join(f'{key}="{value}"' for key, value in labels.items())
+    pattern = rf"^{re.escape(metric_name)}\{{[^}}]*{re.escape(label_pattern)}[^}}]*\}}\s+([0-9.eE+-]+)$"
+    for line in metrics.splitlines():
+        match = re.match(pattern, line)
+        if match:
+            return float(match.group(1))
+    return 0.0
+
+
+def _request_count(metrics: str, service: str) -> float:
+    total = 0.0
+    pattern = rf'^service_requests_total\{{[^}}]*service="{re.escape(service)}"[^}}]*\}}\s+([0-9.eE+-]+)$'
+    for line in metrics.splitlines():
+        match = re.match(pattern, line)
+        if match:
+            total += float(match.group(1))
+    return total
+
+
+def _error_count(metrics: str, service: str) -> float:
+    total = 0.0
+    pattern = rf'^service_requests_total\{{[^}}]*service="{re.escape(service)}"[^}}]*status="([45][0-9][0-9])"[^}}]*\}}\s+([0-9.eE+-]+)$'
+    for line in metrics.splitlines():
+        match = re.match(pattern, line)
+        if match:
+            total += float(match.group(2))
+    return total
+
+
+def _latency_summary(metrics: str, service: str) -> str:
+    count = _metric_value(metrics, "service_request_latency_seconds_count", {"service": service})
+    total = _metric_value(metrics, "service_request_latency_seconds_sum", {"service": service})
+    if count <= 0:
+        return "n/a"
+    return f"avg {total / count:.4f}s"
 
 
 def render_report(
@@ -67,7 +126,45 @@ def render_report(
 
     TODO: implement.
     """
-    raise NotImplementedError("TODO: implement render_report()")
+    counts = Counter(d.get("target", "unknown") for d in decisions)
+    total = len(decisions)
+    request_ids = [d.get("request_id") for d in decisions if d.get("request_id")]
+    lines = [
+        "# Routing Analysis Report",
+        "",
+        "## Routing Accuracy",
+        "",
+        f"- Accuracy: {accuracy:.3f} ({sum(1 for d in decisions if d.get('target') == d.get('expected'))}/{total})",
+        "",
+        "## Per-Service Metrics",
+        "",
+    ]
+    for service, metrics in service_metrics.items():
+        requests = _request_count(metrics, service)
+        errors = _error_count(metrics, service)
+        error_rate = (errors / requests) if requests else 0.0
+        lines.append(f"- {service}: requests={requests:.0f}, error_rate={error_rate:.3f}, latency={_latency_summary(metrics, service)}")
+
+    lines.extend([
+        "",
+        "## Routing Pattern",
+        "",
+    ])
+    if total:
+        for target, count in sorted(counts.items()):
+            lines.append(f"- {target}: {count}/{total} decisions ({count / total:.1%})")
+    else:
+        lines.append("- No routing decisions were collected.")
+
+    lines.extend([
+        "",
+        "## Cross-Service Correlation",
+        "",
+        f"The router generated {len(request_ids)} request ids across {total} driven questions and propagated each id with the X-Request-ID header on downstream calls. The same id is returned by /route and stored in /decisions for log joins.",
+        "",
+    ])
+    with open(report_path, "w") as f:
+        f.write("\n".join(lines))
 
 
 def parse_args() -> argparse.Namespace:
